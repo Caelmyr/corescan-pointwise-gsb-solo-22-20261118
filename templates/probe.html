@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CoreScan · 探头巡检装夹卡</title><link rel="stylesheet" href="/static/core.css"><link rel="stylesheet" href="/static/probe.css"></head>
+<body><header><div><b>CoreScan</b><span>铸件孔道 · 探头巡检装夹卡</span></div><nav><a href="/">三维体数据检查台</a><a href="/prepare">二维图像准备</a><button id="new">新建项目</button></nav></header>
+<div id="notice" role="status">选择含原始扫描与重复扫描的项目，填写或载入示例装夹卡。所有坐标均为 Z / Y / X 毫米。</div>
+<main><aside><h2>检查项目</h2><select id="projects" aria-label="检查项目"></select><button id="reload">刷新项目</button>
+<h2>体数据</h2><div class="hint">原始扫描用于建卡与候选评估；重复扫描用于带已知偏移的复验。</div><div id="volumes"></div>
+<h2>装夹卡</h2><div id="cards"></div></aside>
+<section class="workspace"><div class="heading"><div><h1 id="title">探头巡检装夹卡</h1><p id="subtitle">两套夹具任选其一 · 实际球头扫掠 · 缺证与碰壁分别记账</p></div><div><button id="snapshot">保存检查快照</button><button id="exportProject">导出项目</button></div></div>
+<div class="panel"><h2>1. 装夹卡参数（一张卡，两套候选）</h2>
+<div class="grid2"><label>原始扫描<select id="originalVolume"></select></label><label>重复扫描（复验时选）<select id="repeatVolume"></select></label></div>
+<label>灰度界限：低于此值判为空腔，达到此值判为实测实体<input id="threshold" type="number" step="0.01"></label>
+<div class="grid2"><label>入口允许范围 [z0,z1,y0,y1,x0,x1] mm<input id="entryWindow" placeholder="-12.925,-10.8,-3,3,-4,4"></label><label>出口允许范围 [z0,z1,y0,y1,x0,x1] mm<input id="exitWindow" placeholder="10.8,12.925,-3,3,-4,4"></label></div>
+<label>采样步长 mm（留空按最小体素间距的一半）<input id="stepMm" type="number" step="0.01" placeholder="自动"></label>
+<div class="grid2"><div class="subpanel"><h3>轴向快装 · 细探头（横轴不动）</h3><label>探头半径 mm<input id="axialRadius" type="number" step="0.05"></label><label>候选折线（每行一条，点用分号分隔）<textarea id="axialCandidates" class="poly"></textarea></label></div>
+<div class="subpanel"><h3>横移跟弯 · 大探头</h3><label>探头半径 mm<input id="articulatedRadius" type="number" step="0.05"></label><label>候选折线（每行一条，点用分号分隔）<textarea id="articulatedCandidates" class="poly"></textarea></label></div></div>
+<div class="row-actions"><button id="loadDemo">填入合成铸件示例卡</button><button class="primary" id="createCard">评估候选并建卡</button></div>
+<p class="hint">折线点写作 <code>z,y,x; z,y,x; …</code>，全部为物理毫米。轴向夹具的非进给轴坐标必须恒定且进给单调。</p></div>
+<div class="panel"><h2>2. 两套方案对比与实际选择</h2><div id="comparison" class="hint">建卡后在此对比：细头横轴不动、路短；大探头能过弯但需要横移。只有无实体碰壁的候选可发出。</div></div>
+<div class="panel"><h2>3. 重复扫描复验（带已知偏移，按原卡与实际头尺寸）</h2>
+<div class="grid3"><label>本次装夹相对原件的偏移 [z,y,x] mm<input id="offsetMm" placeholder="0.33,-0.33,0.21"></label><label>实际探头半径 mm（留空沿用所选夹具半径）<input id="actualRadius" type="number" step="0.05" placeholder="沿用卡内半径"></label><label>备注<input id="verifyNote"></label></div>
+<div class="row-actions"><button id="verify" class="primary">按原卡复验两份扫描</button><button id="signoff">签收判定</button><button id="downloadCard">下载本卡结果 ZIP</button></div>
+<p class="hint">复验沿原卡原折线与实际头尺寸重算扫掠体，不因中心线读数相同而签收；碰壁拒收，缺证保留待补，不换线、不换细头。</p></div>
+<div class="panel"><h2>4. 当前装夹卡状态与核实位置</h2><pre id="cardDetail">尚未建卡</pre><div id="verificationViews"></div><div id="maskViews" class="result-images"></div></div>
+<footer>装夹卡、实际选择、两份扫描的核实位置、缺证与碰壁范围随检查快照和项目导出持久保存；CoreScan不用于安全认证。</footer>
+</section></main><script src="/static/probe.js"></script></body></html>

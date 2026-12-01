@@ -46,7 +46,7 @@ class Store:
     def create(self, name):
         with self.lock:
             now = time.time()
-            doc = {'id': uuid.uuid4().hex, 'name': str(name or '工业切片检查')[:120], 'revision': 0, 'created': now, 'updated': now, 'volumes': [], 'runs': [], 'notes': '', 'snapshots': []}
+            doc = {'id': uuid.uuid4().hex, 'name': str(name or '工业切片检查')[:120], 'revision': 0, 'created': now, 'updated': now, 'volumes': [], 'runs': [], 'probe_cards': [], 'notes': '', 'snapshots': []}
             self.write(self.documents / (doc['id'] + '.json'), doc)
             return doc
 
@@ -122,9 +122,15 @@ class Store:
         return record
 
     def snapshot(self, doc, label):
-        snap = {'id': uuid.uuid4().hex, 'name': str(label)[:120], 'created': time.time(), 'revision': doc['revision'], 'volumes': deepcopy(doc['volumes']), 'run_ids': [r['id'] for r in doc['runs']], 'notes': doc['notes']}
+        snap = {'id': uuid.uuid4().hex, 'name': str(label)[:120], 'created': time.time(), 'revision': doc['revision'], 'volumes': deepcopy(doc['volumes']), 'run_ids': [r['id'] for r in doc['runs']], 'probe_cards': deepcopy(doc.get('probe_cards', [])), 'notes': doc['notes']}
         doc['snapshots'].append(snap)
         return snap
+
+    def probe_card(self, doc, card_id):
+        record = next((c for c in doc.get('probe_cards', []) if c['id'] == card_id), None)
+        if record is None:
+            raise InputError('探头装夹卡不存在')
+        return record
 
     def export_run(self, doc, rid):
         run = self.run(doc, rid)
@@ -166,8 +172,25 @@ class Store:
         for run in doc['runs']:
             keys.update(run['images'].values())
             keys.update(run['maps'].values())
+        for card in doc.get('probe_cards', []):
+            keys.update(card.get('mask_assets', {}).values())
+            for verification in card.get('verifications', []):
+                for scan in verification.get('scans', []):
+                    keys.update(scan.get('mask_assets', {}).values())
         with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as archive:
             archive.writestr('project.json', json.dumps(doc, ensure_ascii=False, indent=2))
             for key in sorted(keys):
                 archive.writestr('objects/' + key + '.npy', npy_bytes(self.array(key)))
+        return output.getvalue()
+
+    def export_probe_card(self, doc, card):
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr('probe_card.json', json.dumps(card, ensure_ascii=False, indent=2, allow_nan=False))
+            mask_assets = list(card.get('mask_assets', {}).items())
+            for verification in card.get('verifications', []):
+                mask_assets += [(verification['scan_role'] + '_' + name, key)
+                                for name, key in verification.get('mask_assets', {}).items()]
+            for name, key in mask_assets:
+                archive.writestr('masks/' + name + '.npy', npy_bytes(self.array(key)))
         return output.getvalue()

@@ -7,6 +7,7 @@ from .core import InputError, decode, metadata, png_bytes, npy_bytes, axis_index
 from .storage import Store, Conflict
 from . import volume_ops as vo
 from . import segmentation as seg
+from . import probe
 from .demos import make_demo
 
 OPERATIONS = {
@@ -103,6 +104,10 @@ def install(app, data_dir):
     @app.get('/')
     def core_home():
         return render_template('core.html')
+
+    @app.get('/probe')
+    def probe_home():
+        return render_template('probe.html')
 
     @app.get('/core/health')
     def core_health():
@@ -212,3 +217,165 @@ def install(app, data_dir):
     @app.get('/core/projects/<pid>/download')
     def project_download(pid):
         return send_file(io.BytesIO(store.export_project(store.load(pid))), mimetype='application/zip', as_attachment=True, download_name='corescan-project.zip')
+
+    def _mask_assets(store, masks):
+        return {name: store.put(arr.astype(np.uint8)) for name, arr in masks.items()}
+
+    @app.post('/core/projects/<pid>/probe/demo-template')
+    def probe_demo_template(pid):
+        def build(doc, p):
+            if not doc['volumes']:
+                raise InputError('项目中还没有体数据')
+            vid = p.get('volume_id')
+            record = store.find(doc, vid) if vid else doc['volumes'][0]
+            return {'template': probe.demo_template(record), 'volume_id': record['id']}
+        return mutate(pid, build)
+
+    @app.post('/core/projects/<pid>/probe/cards')
+    def probe_card_create(pid):
+        def build(doc, p):
+            vid = p.get('volume_id')
+            if not vid:
+                raise InputError('请指定原始扫描体数据')
+            record = store.find(doc, vid)
+            data, valid = store.arrays(record)
+            spec = probe.parse_card(p.get('card'))
+            evaluation = probe.evaluate_card(spec, data, valid, record['meta'])
+            card = {'id': probe.new_card_id(), 'name': str(p.get('card', {}).get('name', '探头巡检装夹卡'))[:120],
+                    'created': probe.stamp(), 'status': 'draft',
+                    'original_volume_id': vid,
+                    'gray_threshold': spec['gray_threshold'],
+                    'entry_window': spec['entry_window'], 'exit_window': spec['exit_window'],
+                    'sample_step_mm': spec['sample_step_mm'],
+                    'spec': spec['setups'], 'evaluation': evaluation,
+                    'selection': None, 'verifications': [], 'signoff': None,
+                    'mask_assets': {}}
+            doc['probe_cards'].append(card)
+            return card
+        return mutate(pid, build)
+
+    @app.post('/core/projects/<pid>/probe/cards/<cid>/select')
+    def probe_card_select(pid, cid):
+        def choose(doc, p):
+            card = store.probe_card(doc, cid)
+            if card['status'] != 'draft':
+                raise Conflict('装夹卡已发出，实际选择不可更改')
+            setup_key = p.get('setup')
+            if setup_key not in probe.SETUPS:
+                raise InputError('请选择axial或articulated')
+            candidate_index = integer(p.get('candidate_index'), '候选折线序号', 0, probe.MAX_CANDIDATES - 1)
+            setup = card['evaluation'].get(setup_key)
+            if setup is None or not any(c['index'] == candidate_index for c in setup['candidates']):
+                raise InputError('候选折线不存在')
+            chosen = next(c for c in setup['candidates'] if c['index'] == candidate_index)
+            if chosen['report']['verdict'] != 'clear_of_solid':
+                raise InputError('该候选折线存在实体碰壁，不能作为发出方案；缺证允许保留，但碰壁不可放行')
+            record = store.find(doc, card['original_volume_id'])
+            data, valid = store.arrays(record)
+            outcome = probe.evaluate_path(data, valid, record['meta'], chosen['points'],
+                                          setup['radius_mm'], card['gray_threshold'], card['sample_step_mm'])
+            card['mask_assets'] = _mask_assets(store, outcome['masks'])
+            card['selection'] = {'setup': setup_key, 'setup_label': probe.SETUP_LABELS[setup_key],
+                                 'candidate_index': candidate_index,
+                                 'radius_mm': setup['radius_mm'], 'points': chosen['points'],
+                                 'selected_at': probe.stamp(),
+                                 'original_evaluation': outcome['report'],
+                                 'original_centerline': outcome['centerline']}
+            card['status'] = 'issued'
+            return card
+        return mutate(pid, choose)
+
+    @app.post('/core/projects/<pid>/probe/cards/<cid>/verify')
+    def probe_card_verify(pid, cid):
+        def verify(doc, p):
+            card = store.probe_card(doc, cid)
+            if card['status'] != 'issued' or not card.get('selection'):
+                raise InputError('请先在两套方案中实际选择并发出装夹卡')
+            repeat_id = p.get('repeat_volume_id')
+            if not repeat_id:
+                raise InputError('请指定同行回传的重复扫描体数据')
+            repeat_record = store.find(doc, repeat_id)
+            original_record = store.find(doc, card['original_volume_id'])
+            offset = probe.finite_vector(p.get('offset_mm', [0, 0, 0]), '装夹相对原件的已知偏移')
+            actual_radius = p.get('actual_radius_mm')
+            actual_radius = card['selection']['radius_mm'] if actual_radius is None else number(actual_radius, '实际探头半径mm', 1e-5, 50)
+            note = str(p.get('note', ''))[:1000]
+            selection = card['selection']
+            scans = []
+            original_data, _ = store.arrays(original_record)
+            for role, scan_record in (('original', original_record), ('repeat', repeat_record)):
+                scan_data, scan_valid = store.arrays(scan_record)
+                if scan_data.shape != original_data.shape or not np.allclose(scan_record['meta']['spacing'], original_record['meta']['spacing'], atol=1e-8):
+                    raise InputError('两份扫描需要同形状、同体素间距；偏移以共同物理毫米坐标给出')
+                scan_offset = [0.0, 0.0, 0.0] if role == 'original' else offset
+                outcome = probe.evaluate_path(scan_data, scan_valid, scan_record['meta'], selection['points'],
+                                              actual_radius, card['gray_threshold'],
+                                              card['sample_step_mm'], scan_offset)
+                scans.append({'scan_role': role, 'volume_id': scan_record['id'], 'volume_name': scan_record['name'],
+                              'offset_mm': scan_offset, 'actual_radius_mm': actual_radius,
+                              'report': outcome['report'], 'centerline': outcome['centerline'],
+                              'mask_assets': _mask_assets(store, outcome['masks'])})
+            entry = {'id': probe.new_card_id(), 'created': probe.stamp(), 'note': note,
+                     'offset_mm': offset, 'actual_radius_mm': actual_radius,
+                     'repeat_volume_id': repeat_id, 'scans': scans}
+            card['verifications'].append(entry)
+            card['signoff'] = None
+            card['status'] = 'verified'
+            return entry
+        return mutate(pid, verify)
+
+    @app.post('/core/projects/<pid>/probe/cards/<cid>/signoff')
+    def probe_card_signoff(pid, cid):
+        def sign(doc, p):
+            card = store.probe_card(doc, cid)
+            if card['status'] != 'verified' or not card.get('verifications'):
+                raise InputError('缺少重复扫描复验记录，不能签收')
+            latest = card['verifications'][-1]
+            blocked = [s['scan_role'] for s in latest['scans'] if s['report']['solid_contact_samples'] > 0]
+            if blocked:
+                raise InputError('复验在' + '、'.join(blocked) + '扫描中出现实体碰壁，拒绝签收；不得换线或换细头充数')
+            missing = {s['scan_role']: {'samples': s['report']['missing_evidence_samples'],
+                                        'voxels': s['report']['missing_voxels_in_sweep'],
+                                        'intervals_mm': s['report']['missing_intervals_mm']}
+                       for s in latest['scans'] if s['report']['has_missing_evidence']}
+            decision = 'signed_with_pending_evidence' if missing else 'signed'
+            card['signoff'] = {'decision': decision, 'created': probe.stamp(),
+                               'verification_id': latest['id'],
+                               'missing_evidence': missing,
+                               'note': '缺证允许待补；本卡选择、折线与实际头尺寸保持不变。' if missing else '两份扫描的实际探头扫掠均未碰实体。'}
+            card['status'] = decision
+            return card['signoff']
+        return mutate(pid, sign)
+
+    @app.get('/core/projects/<pid>/probe/cards/<cid>/download')
+    def probe_card_download(pid, cid):
+        doc = store.load(pid)
+        card = store.probe_card(doc, cid)
+        return send_file(io.BytesIO(store.export_probe_card(doc, card)), mimetype='application/zip',
+                         as_attachment=True, download_name='probe-card-' + card['id'][:8] + '.zip')
+
+    @app.get('/core/projects/<pid>/probe/cards/<cid>/mask/<name>')
+    def probe_card_mask(pid, cid, name):
+        doc = store.load(pid)
+        card = store.probe_card(doc, cid)
+        scope = request.args.get('scope', 'selection')
+        role = request.args.get('scan_role')
+        if name not in ('swept', 'solid_in_sweep', 'missing_in_sweep'):
+            raise InputError('掩膜不存在')
+        key = None
+        if scope == 'selection':
+            key = card.get('mask_assets', {}).get(name)
+        elif scope == 'verification':
+            if card.get('verifications'):
+                for scan in card['verifications'][-1]['scans']:
+                    if role is None or scan['scan_role'] == role:
+                        key = scan['mask_assets'].get(name)
+                        break
+        if key is None:
+            raise InputError('掩膜不存在')
+        arr = store.array(key)
+        counts = arr.reshape(arr.shape[0], -1).sum(axis=1)
+        view = arr[int(np.argmax(counts))].astype(np.float32)
+        # 二值掩膜按 0/1 全量程渲染，避免通用显示窗把细管压成黑图。
+        return Response(png_bytes(view, low=0, high=1), mimetype='image/png',
+                        headers={'Cache-Control': 'no-store'})
