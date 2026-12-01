@@ -7,6 +7,7 @@ from .core import InputError, decode, metadata, png_bytes, npy_bytes, axis_index
 from .storage import Store, Conflict
 from . import volume_ops as vo
 from . import segmentation as seg
+from . import inspection as insp_svc
 from .demos import make_demo
 
 OPERATIONS = {
@@ -208,6 +209,42 @@ def install(app, data_dir):
             doc['notes'] = str(p.get('notes', ''))[:20000]
             return {'notes': doc['notes']}
         return mutate(pid, update)
+
+    # ------------------------------------------------ 封样工业试件检验
+    @app.post('/core/projects/<pid>/sealed/inspections')
+    def sealed_create(pid):
+        return mutate(pid, lambda doc, p: insp_svc.create_inspection(store, doc, p))
+
+    @app.get('/core/projects/<pid>/sealed/inspections/<iid>')
+    def sealed_get(pid, iid):
+        doc = store.load(pid)
+        return jsonify(insp_svc._find(doc, iid))
+
+    @app.post('/core/projects/<pid>/sealed/inspections/<iid>/snapshot')
+    def sealed_snapshot(pid, iid):
+        def change(doc, p):
+            snap = store.snapshot(doc, p.get('name', '封样原证检查快照'))
+            insp_svc.attach_snapshot(doc, iid, snap['id'])
+            return {'snapshot': snap, 'inspection': insp_svc._find(doc, iid)}
+        return mutate(pid, change)
+
+    @app.post('/core/projects/<pid>/sealed/inspections/<iid>/plan-break')
+    def sealed_plan_break(pid, iid):
+        return mutate(pid, lambda doc, p: insp_svc.plan_break(doc, iid, p.get('note', '')))
+
+    @app.post('/core/projects/<pid>/sealed/inspections/<iid>/mark-broken')
+    def sealed_mark_broken(pid, iid):
+        return mutate(pid, lambda doc, p: insp_svc.mark_broken(doc, iid, p.get('note', '')))
+
+    @app.post('/core/projects/<pid>/sealed/inspections/<iid>/handover')
+    def sealed_handover(pid, iid):
+        return mutate(pid, lambda doc, p: insp_svc.handover_sealed(doc, iid, p.get('note', '')))
+
+    @app.post('/core/projects/<pid>/sealed/inspections/<iid>/return')
+    def sealed_return(pid, iid):
+        def change(doc, p):
+            return insp_svc.register_return(store, doc, iid, p)
+        return mutate(pid, change)
 
     @app.get('/core/projects/<pid>/download')
     def project_download(pid):
